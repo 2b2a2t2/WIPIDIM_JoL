@@ -36,10 +36,10 @@
  * @brief This file links some samples into the project
  */
 
-#include "ClintEastwoodInstrumental.h" /* can be created using bin2c from 16bit mono wav file */
-#include "scratch01.h" /* can be created using bin2c from 16bit mono wav file */
-#include "scratch08.h" /* can be created using bin2c from 16bit mono wav file */
-#include "scratch10.h" /* can be created using bin2c from 16bit mono wav file */
+#include "src_part1.h" /* 1.25 s part from 8.0 s of good_source_of_scratch_part2.mp3 */
+#include "src_part2.h" /* 1.25 s part from 16.0 s of good_source_of_scratch_part2.mp3 */
+#include "src_part3.h" /* 1.25 s part from 23.0 s of good_source_of_scratch_part2.mp3 */
+#include "src_part4.h" /* 1.25 s part from 31.0 s of good_source_of_scratch_part2.mp3 */
 #include "good_source_of_scratch_part2.h" /* 6 s clip from good_source_of_scratch_part2.mp3 (16bit mono 44.1 kHz WAV) */
 
 
@@ -52,9 +52,9 @@ struct sample_list_s
 
 struct sample_list_s sample_list[] =
 {
-    {_acClintEastwoodInstrumental, sizeof(_acClintEastwoodInstrumental)},
-    {_acscratch01, sizeof(_acscratch01)},
-    {_acscratch08, sizeof(_acscratch08)},
-    {_acscratch10, sizeof(_acscratch10)},
+    {_acSrcPart1, sizeof(_acSrcPart1)},
+    {_acSrcPart2, sizeof(_acSrcPart2)},
+    {_acSrcPart3, sizeof(_acSrcPart3)},
+    {_acSrcPart4, sizeof(_acSrcPart4)},
     {_acgood_source_of_scratch_part2, sizeof(_acgood_source_of_scratch_part2)},
 };

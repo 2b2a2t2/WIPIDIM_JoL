@@ -23,6 +23,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <esp_sleep.h>
+#include <driver/gpio.h>
+#include <driver/rtc_io.h>
 
 #include "fonts/nasa_fonts.h"
 
@@ -35,6 +37,10 @@ static bool ui_fader_invert = true;  /* false = low end cuts, true = high end cu
 static int ui_touch_thresh = 20;  /* MPR121 touch threshold (higher = less sensitive) */
 static float ui_jog_sens = 1.0f;  /* jog wheel sensitivity multiplier (0.25 .. 2.00) */
 static int ui_jog_smooth = 84;  /* AS5600 pitch smoothing, 0..100 % (84 = old fixed value) */
+static bool ui_live_mode = false; /* false = CONFIG (faders + flip/power), true = LIVE */
+static bool ui_hotcues_view = false; /* LIVE: true = 4x2 hotcue pad grid instead of faders */
+static bool ui_hotcue_trig_pending = false;
+static float ui_hotcue_trig_pos = 0.0f;
 
 /* ---------- layout (landscape 480x272, rotated 90 deg left from portrait) ---------- */
 #define UI_W 480
@@ -43,9 +49,16 @@ static int ui_jog_smooth = 84;  /* AS5600 pitch smoothing, 0..100 % (84 = old fi
 
 #define UI_WAVE_H 68
 #define UI_WAVE_X0 6
-#define UI_WAVE_COLS 468
+#define UI_WAVE_COLS 438
 #define UI_WAVE_CY 34
 #define UI_WAVE_AMP 26
+#define UI_WAVE_ZOOM_MAX 5 /* 1x, 2x, 4x, 8x, 16x, 32x */
+#define UI_WAVE_BTN_W 26
+#define UI_WAVE_BTN_H 26
+#define UI_WAVE_BTN_X (UI_W - 4 - UI_WAVE_BTN_W)
+#define UI_WAVE_BTN_PLUS_Y 6
+#define UI_WAVE_BTN_MINUS_Y 36
+#define UI_WAVE_FINE 8192 /* fine envelope bins for zoom scrolling */
 
 #define UI_BTN_X 13
 #define UI_BTN_Y 74
@@ -56,22 +69,39 @@ static int ui_jog_smooth = 84;  /* AS5600 pitch smoothing, 0..100 % (84 = old fi
 #define UI_BTN_GAP_Y 6
 
 #define UI_SL_COUNT 5
-#define UI_SL_TOP 168
-#define UI_SL_BOT 250
+#define UI_SL_TOP 132
+#define UI_SL_BOT 246
 #define UI_SL_W 14
-#define UI_SL_LABEL_Y 128
-#define UI_SL_VALUE_Y 143
+#define UI_SL_VALUE_Y 250
 #define UI_TOUCH_MIN 5
 #define UI_TOUCH_MAX 60
 #define UI_SENS_MIN 0.25f
 #define UI_SENS_MAX 2.0f
 
+#define UI_MODE_X 356
+#define UI_MODE_Y 134
+#define UI_MODE_W 114
+#define UI_MODE_H 38
 #define UI_FLIP_X 356
-#define UI_FLIP_Y 150
+#define UI_FLIP_Y 180
 #define UI_FLIP_W 114
 #define UI_FLIP_H 38
+#define UI_SAMPLE_X 356
+#define UI_SAMPLE_Y 180
+#define UI_SAMPLE_W 55
+#define UI_SAMPLE_H 38
+#define UI_HOTCUE_X 415
+#define UI_HOTCUE_W 55
+#define UI_HC_X0 6
+#define UI_HC_Y0 136
+#define UI_HC_W 81
+#define UI_HC_H 56
+#define UI_HC_GAP_X 6
+#define UI_HC_GAP_Y 8
+#define UI_HC_COLS 4
+#define UI_HC_ROWS 2
 #define UI_PWR_X 356
-#define UI_PWR_Y 196
+#define UI_PWR_Y 226
 #define UI_PWR_W 114
 #define UI_PWR_H 38
 
@@ -95,12 +125,19 @@ static int ui_jog_smooth = 84;  /* AS5600 pitch smoothing, 0..100 % (84 = old fi
 
 static const char *ui_sample_names[] = { "ARP", "DRUM", "CHIRP", "BASS", "SOURCE" };
 #define UI_SAMPLE_COUNT 5
+static bool ui_hotcue_set[UI_SAMPLE_COUNT][4]; /* hotcue stored per sample and pad */
+static float ui_hotcue_pos[UI_SAMPLE_COUNT][4]; /* stored playback position in samples */
 
 /* min/max envelope of each sample, built once at start */
 static int8_t ui_wave_min[UI_SAMPLE_COUNT][UI_WAVE_COLS];
 static int8_t ui_wave_max[UI_SAMPLE_COUNT][UI_WAVE_COLS];
 static uint32_t ui_wave_samples[UI_SAMPLE_COUNT]; /* PCM sample count per sample */
 static float ui_play_pos_f[UI_SAMPLE_COUNT];     /* tracked playback position (samples) */
+static int ui_wave_zoom = 0;                     /* zoom exponent: 1x .. 32x */
+static int32_t ui_wave_win_start = 0;            /* first visible sample (can be negative when centered) */
+static uint32_t ui_wave_win_len = 1;             /* visible sample count */
+static int8_t ui_fine_min[UI_WAVE_FINE];
+static int8_t ui_fine_max[UI_WAVE_FINE];
 static int ui_cursor_col = -1;                  /* current cursor column, -1 = none */
 static uint32_t ui_last_cursor_ms = 0;
 
@@ -524,30 +561,127 @@ static void ui_build_waveforms(void)
         }
         uint32_t samples = data_size / 2;
         ui_wave_samples[s] = samples;
-        if (samples == 0)
+    }
+}
+
+static void ui_build_wave_fine(void)
+{
+    int s = ui_selected;
+    uint32_t cnt = ui_wave_samples[s];
+    memset(ui_fine_min, 0, sizeof(ui_fine_min));
+    memset(ui_fine_max, 0, sizeof(ui_fine_max));
+    if (cnt == 0)
+    {
+        return;
+    }
+    const uint8_t *d = sample_list[s].data;
+    for (uint32_t f = 0; f < UI_WAVE_FINE; f++)
+    {
+        uint32_t a = (uint32_t)(((uint64_t)cnt * f) / UI_WAVE_FINE);
+        uint32_t b = (uint32_t)(((uint64_t)cnt * (f + 1)) / UI_WAVE_FINE);
+        if (a >= cnt)
         {
             continue;
         }
-        for (int col = 0; col < UI_WAVE_COLS; col++)
+        if (b <= a) b = a + 1;
+        if (b > cnt) b = cnt;
+        int16_t mn = 0, mx = 0;
+        for (uint32_t k = a; k < b; k++)
         {
-            uint32_t a = (uint32_t)(((uint64_t)samples * (uint32_t)col) / UI_WAVE_COLS);
-            uint32_t b = (uint32_t)(((uint64_t)samples * (uint32_t)(col + 1)) / UI_WAVE_COLS);
-            if (b <= a) b = a + 1;
-            if (b > samples) b = samples;
-            int16_t mn = 0, mx = 0;
-            for (uint32_t k = a; k < b; k++)
-            {
-                int16_t v = (int16_t)((uint16_t)d[44 + k * 2] | ((uint16_t)d[44 + k * 2 + 1] << 8));
-                if (v < mn) mn = v;
-                if (v > mx) mx = v;
-            }
-            int vmin = mn / 256;
-            int vmax = mx / 256;
-            if (vmin < -127) vmin = -127;
-            if (vmax > 127) vmax = 127;
-            ui_wave_min[s][col] = (int8_t)vmin;
-            ui_wave_max[s][col] = (int8_t)vmax;
+            int16_t v = (int16_t)((uint16_t)d[44 + k * 2] | ((uint16_t)d[44 + k * 2 + 1] << 8));
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
         }
+        int vmin = mn / 256;
+        int vmax = mx / 256;
+        if (vmin < -127) vmin = -127;
+        if (vmax > 127) vmax = 127;
+        ui_fine_min[f] = (int8_t)vmin;
+        ui_fine_max[f] = (int8_t)vmax;
+    }
+}
+
+static void ui_update_wave_window(void)
+{
+    uint32_t cnt = ui_wave_samples[ui_selected];
+    if (cnt == 0)
+    {
+        ui_wave_win_start = 0;
+        ui_wave_win_len = 1;
+        return;
+    }
+    if (ui_wave_zoom == 0)
+    {
+        ui_wave_win_start = 0;
+        ui_wave_win_len = cnt;
+        return;
+    }
+    uint32_t len = cnt >> ui_wave_zoom;
+    if (len < UI_WAVE_COLS)
+    {
+        len = UI_WAVE_COLS;
+    }
+    if (len > cnt)
+    {
+        len = cnt;
+    }
+    ui_wave_win_len = len;
+    if (len >= cnt)
+    {
+        ui_wave_win_start = 0;
+    }
+    else
+    {
+        /* keep the play cursor in the middle while zoomed in */
+        ui_wave_win_start = (int32_t)ui_play_pos_f[ui_selected] - (int32_t)(len / 2);
+    }
+}
+
+static void ui_build_wave_visible(void)
+{
+    int s = ui_selected;
+    uint32_t cnt = ui_wave_samples[s];
+    if (cnt == 0)
+    {
+        memset(ui_wave_min[s], 0, sizeof(ui_wave_min[s]));
+        memset(ui_wave_max[s], 0, sizeof(ui_wave_max[s]));
+        return;
+    }
+    int32_t start = ui_wave_win_start;
+    uint32_t win = ui_wave_win_len;
+    for (int col = 0; col < UI_WAVE_COLS; col++)
+    {
+        int32_t sa = start + (int32_t)(((uint64_t)win * (uint32_t)col) / UI_WAVE_COLS);
+        int32_t sb = start + (int32_t)(((uint64_t)win * (uint32_t)(col + 1)) / UI_WAVE_COLS);
+        if (sb <= 0 || sa >= (int32_t)cnt)
+        {
+            ui_wave_min[s][col] = 0;
+            ui_wave_max[s][col] = 0;
+            continue;
+        }
+        if (sa < 0) sa = 0;
+        if (sb > (int32_t)cnt) sb = (int32_t)cnt;
+        if (sb <= sa)
+        {
+            ui_wave_min[s][col] = 0;
+            ui_wave_max[s][col] = 0;
+            continue;
+        }
+        uint32_t fa = (uint32_t)(((uint64_t)sa * UI_WAVE_FINE) / cnt);
+        uint32_t fb = (uint32_t)(((uint64_t)sb * UI_WAVE_FINE) / cnt);
+        if (fb <= fa) fb = fa + 1;
+        if (fa >= UI_WAVE_FINE) fa = UI_WAVE_FINE - 1;
+        if (fb > UI_WAVE_FINE) fb = UI_WAVE_FINE;
+        int mn = 0, mx = 0;
+        for (uint32_t k = fa; k < fb; k++)
+        {
+            int vmin = ui_fine_min[k];
+            int vmax = ui_fine_max[k];
+            if (vmin < mn) mn = vmin;
+            if (vmax > mx) mx = vmax;
+        }
+        ui_wave_min[s][col] = (int8_t)mn;
+        ui_wave_max[s][col] = (int8_t)mx;
     }
 }
 
@@ -621,6 +755,10 @@ static int ui_cursor_target_col(void)
     {
         return 0;
     }
+    if (ui_wave_zoom > 0 && ui_wave_win_len < cnt)
+    {
+        return UI_WAVE_COLS / 2; /* zoomed in: cursor stays in the middle */
+    }
     float f = ui_play_pos_f[ui_selected] / (float)cnt;
     if (f < 0.0f) f = 0.0f;
     if (f > 1.0f) f = 1.0f;
@@ -672,6 +810,37 @@ static void ui_update_cursor(bool force)
     }
 }
 
+static void ui_draw_zoom_button(int x, int y, const char *label, bool enabled)
+{
+    ui_fill(x, y, UI_WAVE_BTN_W, UI_WAVE_BTN_H, UI_BG);
+    ui_fill_round(x, y, UI_WAVE_BTN_W, UI_WAVE_BTN_H, UI_BTN_RADIUS, UI_BG);
+    ui_draw_round(x, y, UI_WAVE_BTN_W, UI_WAVE_BTN_H, UI_BTN_RADIUS, enabled ? UI_EDGE : UI_GRID);
+    ui_text_centered(ui_font16, x, y, UI_WAVE_BTN_W, UI_WAVE_BTN_H, label, enabled ? UI_CAPTION : UI_DIM);
+}
+
+static void ui_draw_zoom_buttons(void)
+{
+    ui_draw_zoom_button(UI_WAVE_BTN_X, UI_WAVE_BTN_PLUS_Y, "+", ui_wave_zoom < UI_WAVE_ZOOM_MAX);
+    ui_draw_zoom_button(UI_WAVE_BTN_X, UI_WAVE_BTN_MINUS_Y, "-", ui_wave_zoom > 0);
+}
+
+static void ui_zoom_wave(int dir)
+{
+    int z = ui_wave_zoom + dir;
+    if (z < 0) z = 0;
+    if (z > UI_WAVE_ZOOM_MAX) z = UI_WAVE_ZOOM_MAX;
+    if (z == ui_wave_zoom)
+    {
+        return;
+    }
+    ui_wave_zoom = z;
+    ui_update_wave_window();
+    ui_build_wave_visible();
+    ui_draw_waveform();
+    ui_update_cursor(true);
+    ui_draw_zoom_buttons();
+}
+
 /* called from the audio loop with the pitch used for the selected sample */
 void Ui_AdvancePlayback(float pitch)
 {
@@ -713,12 +882,67 @@ static void ui_draw_button(int i)
     ui_text_centered(ui_font16, x, y, UI_BTN_W, UI_BTN_H, ui_sample_names[i], fg);
 }
 
-static void ui_draw_selected_text(void)
+/* tiny 4x6 pixel font for the fader labels beside the tracks */
+static const uint8_t ui_tiny_font[26][6] = {
+    { 0x6, 0x9, 0x9, 0xF, 0x9, 0x9 }, /* A */
+    { 0xE, 0x9, 0x9, 0xE, 0x9, 0xE }, /* B */
+    { 0x7, 0x8, 0x8, 0x8, 0x8, 0x7 }, /* C */
+    { 0xE, 0x9, 0x9, 0x9, 0x9, 0xE }, /* D */
+    { 0xF, 0x8, 0x8, 0xE, 0x8, 0xF }, /* E */
+    { 0xF, 0x8, 0x8, 0xE, 0x8, 0x8 }, /* F */
+    { 0x7, 0x8, 0x8, 0xB, 0x9, 0x7 }, /* G */
+    { 0x9, 0x9, 0x9, 0xF, 0x9, 0x9 }, /* H */
+    { 0xF, 0x6, 0x6, 0x6, 0x6, 0xF }, /* I */
+    { 0x3, 0x1, 0x1, 0x1, 0x9, 0x6 }, /* J */
+    { 0x9, 0xA, 0xC, 0xA, 0x9, 0x9 }, /* K */
+    { 0x8, 0x8, 0x8, 0x8, 0x8, 0xF }, /* L */
+    { 0x9, 0xF, 0xF, 0x9, 0x9, 0x9 }, /* M */
+    { 0x9, 0xD, 0xB, 0x9, 0x9, 0x9 }, /* N */
+    { 0x6, 0x9, 0x9, 0x9, 0x9, 0x6 }, /* O */
+    { 0xF, 0x9, 0x9, 0xF, 0x8, 0x8 }, /* P */
+    { 0x6, 0x9, 0x9, 0x9, 0xA, 0x5 }, /* Q */
+    { 0xE, 0x9, 0x9, 0xE, 0xA, 0x9 }, /* R */
+    { 0x7, 0x8, 0x8, 0x6, 0x1, 0xE }, /* S */
+    { 0xF, 0x6, 0x6, 0x6, 0x6, 0x6 }, /* T */
+    { 0x9, 0x9, 0x9, 0x9, 0x9, 0x6 }, /* U */
+    { 0x9, 0x9, 0x9, 0x9, 0x6, 0x6 }, /* V */
+    { 0x9, 0x9, 0x9, 0xF, 0xF, 0x9 }, /* W */
+    { 0x9, 0x9, 0x6, 0x6, 0x9, 0x9 }, /* X */
+    { 0x9, 0x9, 0x6, 0x6, 0x6, 0x6 }, /* Y */
+    { 0xF, 0x1, 0x2, 0x4, 0x8, 0xF }  /* Z */
+};
+
+static int ui_tiny_text_width(const char *s)
 {
-    char buf[32];
-    snprintf(buf, sizeof(buf), "SAMPLE: %s", ui_sample_names[ui_selected]);
-    ui_fill(8, 112, 140, 18, UI_BG);
-    ui_text(ui_font12, 10, 115, buf, UI_CAPTION);
+    int n = (int)strlen(s);
+    return n > 0 ? n * 5 - 1 : 0;
+}
+
+static void ui_tiny_text(int x, int y, const char *s, uint16_t color)
+{
+    if (!ui_canvas)
+    {
+        return;
+    }
+    for (const char *p = s; *p; ++p)
+    {
+        if (*p >= 'A' && *p <= 'Z')
+        {
+            const uint8_t *g = ui_tiny_font[*p - 'A'];
+            for (int row = 0; row < 6; row++)
+            {
+                for (int col = 0; col < 4; col++)
+                {
+                    if (g[row] & (0x8 >> col))
+                    {
+                        ui_canvas->drawPixel(x + col, y + row, color);
+                    }
+                }
+            }
+        }
+        x += 5;
+    }
+    ui_mark_rows(y - 1, 8);
 }
 
 static int ui_slider_cx(int which)
@@ -791,7 +1015,7 @@ static void ui_draw_slider_value(int which)
     }
     int cx = ui_slider_cx(which);
     int tw = bff_text_width(ui_font12, buf);
-    ui_fill(cx - 32, UI_SL_VALUE_Y - 3, 64, 18, UI_BG);
+    ui_fill(cx - 32, UI_SL_VALUE_Y - 2, 64, 16, UI_BG);
     ui_text(ui_font12, cx - tw / 2, UI_SL_VALUE_Y, buf, UI_TEXT);
 }
 
@@ -801,7 +1025,7 @@ static void ui_draw_jog_led(void)
     {
         return;
     }
-    const int cx = 464;
+    const int cx = 12;
     const int cy = 258;
     const int r = 5;
     ui_canvas->fillCircle(cx, cy, r, ui_jog_led_on ? UI_ACCENT : UI_BG);
@@ -822,13 +1046,9 @@ void Ui_SetJogTouched(bool touched)
 static void ui_draw_fader_state(void)
 {
     const char *state = ui_fader_cut ? "FADER CUT" : "FADER ON";
-    const char *mode = ui_fader_invert ? " - CUT AT HIGH END" : " - CUT AT LOW END";
     int ws = bff_text_width(ui_font10, state);
-    int wm = bff_text_width(ui_font10, mode);
-    int x = 250 - (ws + wm) / 2;
-    ui_fill(140, 112, 220, 18, UI_BG);
-    ui_text(ui_font10, x, 115, state, ui_fader_cut ? UI_DIM : UI_ACCENT);
-    ui_text(ui_font10, x + ws, 115, mode, UI_CAPTION);
+    ui_fill(230, 112, 120, 18, UI_BG);
+    ui_text(ui_font10, 348 - ws, 116, state, ui_fader_cut ? UI_DIM : UI_ACCENT);
 }
 
 static void ui_draw_flip_button(void)
@@ -847,6 +1067,155 @@ static void ui_draw_power_button(void)
     ui_text_centered(ui_font16, UI_PWR_X, UI_PWR_Y, UI_PWR_W, UI_PWR_H, "POWER OFF", UI_CAPTION);
 }
 
+static void ui_draw_mode_button(void)
+{
+    const char *label = ui_live_mode ? "LIVE" : "CONFIG";
+    uint16_t edge = ui_live_mode ? UI_ACCENT : UI_EDGE;
+    uint16_t fg = ui_live_mode ? UI_ACCENT : UI_CAPTION;
+    ui_fill_round(UI_MODE_X, UI_MODE_Y, UI_MODE_W, UI_MODE_H, UI_BTN_RADIUS, UI_BG);
+    ui_draw_round(UI_MODE_X, UI_MODE_Y, UI_MODE_W, UI_MODE_H, UI_BTN_RADIUS, edge);
+    ui_text_centered(ui_font16, UI_MODE_X, UI_MODE_Y, UI_MODE_W, UI_MODE_H, label, fg);
+}
+
+static void ui_draw_live_small_button(int x, int y, int w, const char *label, bool active)
+{
+    uint16_t fill = active ? UI_ACCENT : UI_BG;
+    uint16_t edge = active ? UI_ACCENT : UI_EDGE;
+    uint16_t fg = active ? UI_BG : UI_CAPTION;
+    ui_fill(x, y, w, UI_SAMPLE_H, UI_BG);
+    ui_fill_round(x, y, w, UI_SAMPLE_H, UI_BTN_RADIUS, fill);
+    ui_draw_round(x, y, w, UI_SAMPLE_H, UI_BTN_RADIUS, edge);
+    ui_text_centered(ui_font10, x, y, w, UI_SAMPLE_H, label, fg);
+}
+
+static void ui_draw_hotcue_button(int x, int y, bool set)
+{
+    ui_fill(x, y, UI_HC_W, UI_HC_H, UI_BG);
+    if (set)
+    {
+        ui_draw_round(x, y, UI_HC_W, UI_HC_H, UI_BTN_RADIUS, UI_TEAL);
+        ui_draw_round(x + 1, y + 1, UI_HC_W - 2, UI_HC_H - 2, UI_BTN_RADIUS - 1, UI_TEAL);
+        ui_text_centered(ui_font12, x, y, UI_HC_W, UI_HC_H, "TRIG", UI_TEXT);
+    }
+    else
+    {
+        ui_draw_round(x, y, UI_HC_W, UI_HC_H, UI_BTN_RADIUS, UI_EDGE);
+        ui_text_centered(ui_font12, x, y, UI_HC_W, UI_HC_H, "SET", UI_CAPTION);
+    }
+}
+
+static void ui_draw_hotcue_delete_button(int x, int y)
+{
+    ui_fill(x, y, UI_HC_W, UI_HC_H, UI_BG);
+    ui_draw_round(x, y, UI_HC_W, UI_HC_H, UI_BTN_RADIUS, UI_EDGE);
+    ui_text_centered(ui_font12, x, y, UI_HC_W, UI_HC_H, "DELETE", UI_CAPTION);
+}
+
+static void ui_draw_right_buttons(void)
+{
+    /* clear the full three-row control column before drawing the active mode */
+    ui_fill(UI_MODE_X, UI_MODE_Y, UI_MODE_W, UI_PWR_Y + UI_PWR_H - UI_MODE_Y, UI_BG);
+    ui_draw_mode_button();
+    if (!ui_live_mode)
+    {
+        ui_draw_flip_button();
+        ui_draw_power_button();
+    }
+    else
+    {
+        ui_draw_live_small_button(UI_SAMPLE_X, UI_SAMPLE_Y, UI_SAMPLE_W, "SAMPLE", false);
+        ui_draw_live_small_button(UI_HOTCUE_X, UI_SAMPLE_Y, UI_HOTCUE_W, "HOTCUES", ui_hotcues_view);
+        ui_draw_live_small_button(UI_SAMPLE_X, UI_PWR_Y, UI_SAMPLE_W, "BEAT", false);
+        ui_draw_live_small_button(UI_HOTCUE_X, UI_PWR_Y, UI_HOTCUE_W, "MIX", false);
+    }
+}
+
+static void ui_draw_faders_area(void)
+{
+    ui_fill(0, UI_SL_TOP - 2, 350, UI_SL_VALUE_Y + 20 - (UI_SL_TOP - 2), UI_BG);
+    const char *labels[UI_SL_COUNT] = { "PITCH", "VOLUME", "TOUCH", "JOG SENS", "SMOOTH" };
+    for (int i = 0; i < UI_SL_COUNT; i++)
+    {
+        int cx = ui_slider_cx(i);
+        int tw = ui_tiny_text_width(labels[i]);
+        int ly = UI_SL_TOP + (UI_SL_BOT - UI_SL_TOP - 6) / 2;
+        ui_tiny_text(cx - UI_SL_W / 2 - 4 - tw, ly, labels[i], UI_CAPTION);
+        ui_draw_slider_value(i);
+        ui_draw_slider(i);
+    }
+    ui_draw_jog_led();
+}
+
+static void ui_draw_hotcues_grid(void)
+{
+    ui_fill(0, UI_SL_TOP - 2, 350, UI_SL_VALUE_Y + 20 - (UI_SL_TOP - 2), UI_BG);
+    for (int col = 0; col < UI_HC_COLS; col++)
+    {
+        int x = UI_HC_X0 + col * (UI_HC_W + UI_HC_GAP_X);
+        ui_draw_hotcue_button(x, UI_HC_Y0, ui_hotcue_set[ui_selected][col]);
+        ui_draw_hotcue_delete_button(x, UI_HC_Y0 + UI_HC_H + UI_HC_GAP_Y);
+    }
+    ui_draw_jog_led();
+}
+
+static void ui_hotcue_press(int pad)
+{
+    if (pad < 0 || pad >= UI_HC_COLS)
+    {
+        return;
+    }
+    int s = ui_selected;
+    uint32_t cnt = ui_wave_samples[s];
+    if (!ui_hotcue_set[s][pad])
+    {
+        float pos = ui_play_pos_f[s];
+        if (cnt > 0)
+        {
+            while (pos >= (float)cnt) pos -= (float)cnt;
+            while (pos < 0.0f) pos += (float)cnt;
+        }
+        ui_hotcue_pos[s][pad] = pos;
+        ui_hotcue_set[s][pad] = true;
+    }
+    ui_hotcue_trig_pos = ui_hotcue_pos[s][pad];
+    ui_hotcue_trig_pending = true;
+    if (ui_hotcues_view)
+    {
+        ui_draw_hotcues_grid();
+    }
+}
+
+static void ui_hotcue_delete(int pad)
+{
+    if (pad < 0 || pad >= UI_HC_COLS)
+    {
+        return;
+    }
+    int s = ui_selected;
+    if (ui_hotcue_set[s][pad])
+    {
+        ui_hotcue_set[s][pad] = false;
+        if (ui_hotcues_view)
+        {
+            ui_draw_hotcues_grid();
+        }
+    }
+}
+
+bool Ui_TakeHotcueTrigger(float *out_pos)
+{
+    if (!ui_hotcue_trig_pending)
+    {
+        return false;
+    }
+    ui_hotcue_trig_pending = false;
+    if (out_pos)
+    {
+        *out_pos = ui_hotcue_trig_pos;
+    }
+    return true;
+}
+
 static void ui_power_off(void)
 {
     digitalWrite(GFX_BL, LOW);
@@ -854,8 +1223,18 @@ static void ui_power_off(void)
     {
         gfx->displayOff();
     }
-    /* keep sensor power on so MPR121 IRQ stays high; a touch pulls IRQ low and wakes the board */
+    /* keep sensor power (IO9 high, IO46 low) and the IRQ pull-up alive during deep sleep,
+       otherwise the floating/low IRQ line wakes the board on its own */
+    pinMode(TEMP_SENSOR_GND_PIN, OUTPUT);
+    digitalWrite(TEMP_SENSOR_GND_PIN, LOW);
+    pinMode(TEMP_SENSOR_3V3_PIN, OUTPUT);
+    digitalWrite(TEMP_SENSOR_3V3_PIN, HIGH);
+    gpio_hold_en((gpio_num_t)TEMP_SENSOR_GND_PIN);
+    gpio_hold_en((gpio_num_t)TEMP_SENSOR_3V3_PIN);
+    gpio_deep_sleep_hold_en();
+
     pinMode(MPR121_IRQ_PIN, INPUT_PULLUP);
+    rtc_gpio_pullup_en((gpio_num_t)MPR121_IRQ_PIN);
     esp_sleep_enable_ext0_wakeup((gpio_num_t)MPR121_IRQ_PIN, 0);
     delay(50);
     esp_deep_sleep_start();
@@ -875,6 +1254,8 @@ static void ui_redraw_sensor_pitch(void)
     }
 }
 
+static void ui_draw_zoom_buttons(void);
+
 static void ui_select_sample(int idx)
 {
     if (idx < 0 || idx >= UI_SAMPLE_COUNT || idx == ui_selected)
@@ -883,11 +1264,18 @@ static void ui_select_sample(int idx)
     }
     int old = ui_selected;
     ui_selected = idx;
+    ui_build_wave_fine();
+    ui_update_wave_window();
+    ui_build_wave_visible();
     ui_draw_button(old);
     ui_draw_button(idx);
-    ui_draw_selected_text();
     ui_draw_waveform();
     ui_update_cursor(true);
+    ui_draw_zoom_buttons();
+    if (ui_hotcues_view)
+    {
+        ui_draw_hotcues_grid();
+    }
 }
 
 static void ui_update_from_y(int which, int ty)
@@ -957,6 +1345,32 @@ static void ui_toggle_fader(void)
     ui_draw_fader_state();
 }
 
+static void ui_toggle_mode(void)
+{
+    ui_live_mode = !ui_live_mode;
+    ui_hotcues_view = false;
+    ui_draw_right_buttons();
+    ui_draw_faders_area();
+}
+
+static void ui_toggle_hotcues(void)
+{
+    if (!ui_live_mode)
+    {
+        return;
+    }
+    ui_hotcues_view = !ui_hotcues_view;
+    ui_draw_right_buttons();
+    if (ui_hotcues_view)
+    {
+        ui_draw_hotcues_grid();
+    }
+    else
+    {
+        ui_draw_faders_area();
+    }
+}
+
 /* called from the audio loop, redraws at most 10 times per second */
 void Ui_SetSensorPitch(float pitch)
 {
@@ -1006,9 +1420,12 @@ void Ui_Setup(void)
 
     /* header: waveform of the selected sample with play cursor */
     ui_build_waveforms();
+    ui_build_wave_fine();
+    ui_update_wave_window();
+    ui_build_wave_visible();
     ui_draw_waveform();
     ui_update_cursor(true);
-    ui_draw_selected_text();
+    ui_draw_zoom_buttons();
     ui_redraw_sensor_pitch();
 
     /* sample buttons */
@@ -1017,22 +1434,11 @@ void Ui_Setup(void)
         ui_draw_button(i);
     }
 
-    /* vertical faders: pitch, volume, touch threshold, jog sensitivity */
-    {
-        const char *labels[UI_SL_COUNT] = { "PITCH", "VOLUME", "TOUCH", "JOG SENS", "SMOOTH" };
-        for (int i = 0; i < UI_SL_COUNT; i++)
-        {
-            int cx = ui_slider_cx(i);
-            int tw = bff_text_width(ui_font12, labels[i]);
-            ui_text(ui_font12, cx - tw / 2, UI_SL_LABEL_Y, labels[i], UI_CAPTION);
-            ui_draw_slider_value(i);
-            ui_draw_slider(i);
-        }
-    }
+    /* vertical faders: pitch, volume, touch threshold, jog sensitivity, smooth */
+    ui_draw_faders_area();
 
-    /* fader flip/power buttons and state/mode line */
-    ui_draw_flip_button();
-    ui_draw_power_button();
+    /* mode toggle + config/live buttons, fader state and jog touch LED */
+    ui_draw_right_buttons();
     ui_draw_fader_state();
     ui_draw_jog_led();
 
@@ -1125,22 +1531,78 @@ void Ui_Loop(void)
                     }
                 }
 
-                /* flip fader button */
-                if (tx >= UI_FLIP_X && tx < UI_FLIP_X + UI_FLIP_W &&
-                    ty >= UI_FLIP_Y && ty < UI_FLIP_Y + UI_FLIP_H)
+                /* waveform zoom buttons: + above, - below, both on the right */
+                if (tx >= UI_WAVE_BTN_X && tx < UI_WAVE_BTN_X + UI_WAVE_BTN_W &&
+                    ty >= UI_WAVE_BTN_PLUS_Y && ty < UI_WAVE_BTN_PLUS_Y + UI_WAVE_BTN_H)
                 {
-                    ui_toggle_fader();
+                    ui_zoom_wave(1);
+                }
+                if (tx >= UI_WAVE_BTN_X && tx < UI_WAVE_BTN_X + UI_WAVE_BTN_W &&
+                    ty >= UI_WAVE_BTN_MINUS_Y && ty < UI_WAVE_BTN_MINUS_Y + UI_WAVE_BTN_H)
+                {
+                    ui_zoom_wave(-1);
                 }
 
-                /* power off button: backlight off + deep sleep */
-                if (tx >= UI_PWR_X && tx < UI_PWR_X + UI_PWR_W &&
-                    ty >= UI_PWR_Y && ty < UI_PWR_Y + UI_PWR_H)
+                /* CONFIG / LIVE toggle button */
+                if (tx >= UI_MODE_X && tx < UI_MODE_X + UI_MODE_W &&
+                    ty >= UI_MODE_Y && ty < UI_MODE_Y + UI_MODE_H)
                 {
-                    ui_power_off();
+                    ui_toggle_mode();
+                }
+
+                if (ui_live_mode)
+                {
+                    /* HOTCUES button toggles the pad grid in place of the faders */
+                    if (tx >= UI_HOTCUE_X && tx < UI_HOTCUE_X + UI_HOTCUE_W &&
+                        ty >= UI_SAMPLE_Y && ty < UI_SAMPLE_Y + UI_SAMPLE_H)
+                    {
+                        ui_toggle_hotcues();
+                    }
+                }
+
+                if (ui_hotcues_view)
+                {
+                    /* hotcue grid: top row SET/TRIG, bottom row DELETE */
+                    for (int row = 0; row < UI_HC_ROWS; row++)
+                    {
+                        int y = UI_HC_Y0 + row * (UI_HC_H + UI_HC_GAP_Y);
+                        for (int col = 0; col < UI_HC_COLS; col++)
+                        {
+                            int x = UI_HC_X0 + col * (UI_HC_W + UI_HC_GAP_X);
+                            if (tx >= x && tx < x + UI_HC_W && ty >= y && ty < y + UI_HC_H)
+                            {
+                                if (row == 0)
+                                {
+                                    ui_hotcue_press(col);
+                                }
+                                else
+                                {
+                                    ui_hotcue_delete(col);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!ui_live_mode)
+                {
+                    /* flip fader button */
+                    if (tx >= UI_FLIP_X && tx < UI_FLIP_X + UI_FLIP_W &&
+                        ty >= UI_FLIP_Y && ty < UI_FLIP_Y + UI_FLIP_H)
+                    {
+                        ui_toggle_fader();
+                    }
+
+                    /* power off button: backlight off + deep sleep */
+                    if (tx >= UI_PWR_X && tx < UI_PWR_X + UI_PWR_W &&
+                        ty >= UI_PWR_Y && ty < UI_PWR_Y + UI_PWR_H)
+                    {
+                        ui_power_off();
+                    }
                 }
 
                 /* vertical sliders */
-                if (ty >= UI_SL_TOP - 16 && ty <= UI_SL_BOT + 14)
+                if (!ui_hotcues_view && ty >= UI_SL_TOP - 4 && ty <= UI_SL_BOT + 18)
                 {
                     for (int i = 0; i < UI_SL_COUNT; i++)
                     {
@@ -1165,11 +1627,26 @@ void Ui_Loop(void)
         ui_was_touched = touched;
     }
 
-    /* play cursor animation, 30 fps max; tiny 4-column strips only */
+    /* play cursor animation, 30 fps max; when zoomed in the waveform scrolls under a fixed center cursor */
     if (now - ui_last_cursor_ms >= 33)
     {
         ui_last_cursor_ms = now;
-        ui_update_cursor(false);
+        if (ui_wave_zoom > 0 && ui_wave_win_len < ui_wave_samples[ui_selected])
+        {
+            int32_t old_start = ui_wave_win_start;
+            ui_update_wave_window();
+            if (ui_wave_win_start != old_start)
+            {
+                ui_build_wave_visible();
+                ui_draw_waveform();
+                ui_draw_zoom_buttons();
+                ui_update_cursor(true);
+            }
+        }
+        else
+        {
+            ui_update_cursor(false);
+        }
     }
 
     ui_flush_band();

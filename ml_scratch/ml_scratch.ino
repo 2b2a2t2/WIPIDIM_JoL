@@ -81,6 +81,11 @@ void setup(void)
     delay(3000);
     Serial.printf("ml_scratch\n");
 
+    /* release deep-sleep pad holds from the power-off state */
+    gpio_deep_sleep_hold_dis();
+    gpio_hold_dis((gpio_num_t)TEMP_SENSOR_3V3_PIN);
+    gpio_hold_dis((gpio_num_t)TEMP_SENSOR_GND_PIN);
+
     ScratchSensor_Setup(); /* AS5600 on Wire1 (pins 18/17) */
     Mpr_Setup();           /* MPR121 on Wire1: play button + jog wheel touch */
     Fader_Setup();         /* cross fader potentiometer on GPIO16 */
@@ -154,12 +159,23 @@ void loop_4th(void)
     }
     else
     {
-        /* paused: turning the jog moves the play position and makes scratch audio */
-        pitch = sensorPitch;
+        /* paused: only a touched jogwheel moves the position and makes scratch audio;
+           when not touched the AS5600 is ignored so its jitter cannot affect playback */
+        if (mpr_jog_down)
+        {
+            if (sensorPitch > -0.05f && sensorPitch < 0.05f)
+            {
+                pitch = 0.0f;
+            }
+            else
+            {
+                pitch = sensorPitch;
+            }
+        }
     }
     Scratch_SetPitchAbs(pitch, (uint8_t)ui_selected);
     Ui_AdvancePlayback(pitch); /* keep waveform play cursor in sync */
-    Ui_SetSensorPitch(sensorPitch);
+    Ui_SetSensorPitch((!ui_playing && !mpr_jog_down) ? 0.0f : sensorPitch);
 }
 
 /**
@@ -198,6 +214,16 @@ void loop(void)
         /* play button: toggle play / pause of the selected sample */
         mpr_play_event = false;
         ui_playing = !ui_playing;
+    }
+
+    {
+        float hc_pos = 0.0f;
+        if (Ui_TakeHotcueTrigger(&hc_pos))
+        {
+            ui_playing = true;
+            ui_play_pos_f[ui_selected] = hc_pos;
+            Scratch_SetPosition(hc_pos, (uint8_t)ui_selected);
+        }
     }
 
     if (ui_selected != last_selected)
