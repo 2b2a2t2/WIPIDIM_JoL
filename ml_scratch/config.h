@@ -105,10 +105,23 @@
 /* Cross fader potentiometer on GPIO16 (same as jc4827w543_cutbox POT_PIN) */
 #define FADER_PIN 16
 
+/* microSD card slot on the JC4827W543 board (SPI) */
+#define SD_SCK_PIN 12
+#define SD_MOSI_PIN 11
+#define SD_MISO_PIN 13
+#define SD_CS_PIN 10
+
+/* sample slots: 5 flash sample buttons + up to 8 WAV files from the SD card */
+#define UI_SAMPLE_COUNT 5 /* ARP, DRUM, CHIRP, BASS, SOURCE */
+#define UI_SD_MAX 8       /* SD WAV files, selected in the BEAT page */
+#define SAMPLE_TOTAL_COUNT (UI_SAMPLE_COUNT + UI_SD_MAX)
+
 /* MPR121 touch board on Wire1 (same bus as AS5600, same as jc4827w543_cutbox) */
 #define MPR121_ADDR 0x5A
 #define MPR121_PLAY_PAD 11 /* pad 11: play button, restarts the selected sample (pad 0 is not connected) */
 #define MPR121_JOG_PAD 1   /* pad 1: jog wheel touch, pauses/scratch while touched */
-#define MPR121_IRQ_PIN 17  /* MPR121 IRQ (active low) on free RTC GPIO17: wakes the board from deep sleep */
+/* 6 buttons: physical button order -> MPR121 pad. Button i controls LED i (strip) and screen LED i. */
+#define MPR121_BTN_PADS {7, 9, 8, 10, 6, 5}
+#define MPR121_IRQ_PIN 18  /* MPR121 IRQ (active low) wired to IO18 */
 
 /* AS5600 reading is done in ui_display.h on Wire1 (AS5600_ENABLED is off) */

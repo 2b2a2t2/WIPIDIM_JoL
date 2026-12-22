@@ -36,6 +36,8 @@
  * @brief This file links some samples into the project
  */
 
+#include "../config.h"
+
 #include "src_part1.h" /* 1.25 s part from 8.0 s of good_source_of_scratch_part2.mp3 */
 #include "src_part2.h" /* 1.25 s part from 16.0 s of good_source_of_scratch_part2.mp3 */
 #include "src_part3.h" /* 1.25 s part from 23.0 s of good_source_of_scratch_part2.mp3 */
@@ -50,7 +52,8 @@ struct sample_list_s
 } ;
 
 
-struct sample_list_s sample_list[] =
+/* slots 0..4 = flash samples; slots 5..12 are filled at boot from the SD card (PSRAM) */
+struct sample_list_s sample_list[SAMPLE_TOTAL_COUNT] =
 {
     {_acSrcPart1, sizeof(_acSrcPart1)},
     {_acSrcPart2, sizeof(_acSrcPart2)},

@@ -47,7 +47,10 @@
 
 #include "samples/all_samples.h"
 #include "ui_display.h"
+#include "fx_audio.h"
+#include "sd_samples.h"
 #include "mpr121_input.h"
+#include "ws2812_leds.h"
 
 #define ML_SYNTH_INLINE_DECLARATION
 #include <ml_inline.h> /*!< required library: ML SynthTools from https://github.com/marcel-licence/ML_SynthTools */
@@ -86,7 +89,7 @@ void setup(void)
     gpio_hold_dis((gpio_num_t)TEMP_SENSOR_3V3_PIN);
     gpio_hold_dis((gpio_num_t)TEMP_SENSOR_GND_PIN);
 
-    ScratchSensor_Setup(); /* AS5600 on Wire1 (pins 18/17) */
+    ScratchSensor_Setup(); /* AS5600 on Wire1 (temporary pins 5/14) */
     Mpr_Setup();           /* MPR121 on Wire1: play button + jog wheel touch */
     Fader_Setup();         /* cross fader potentiometer on GPIO16 */
 
@@ -101,11 +104,12 @@ void setup(void)
 #endif
 
     Scratch_Init(SAMPLE_RATE);
+    Fx_Setup();
 
     /*
      * load static samples from flash assigned to note C (36) ++
      */
-    for (uint32_t i = 0; i < sizeof(sample_list) / sizeof(sample_list[0]); i++)
+    for (uint32_t i = 0; i < UI_SAMPLE_COUNT; i++)
     {
         if (Scratch_AddSampleStatic((const uint8_t *)sample_list[i].data, sample_list[i].len, 36 + i))
         {
@@ -118,13 +122,29 @@ void setup(void)
         Scratch_SetPitchAbs(0, i);
     }
 
+    SdSamples_Load(); /* add WAV files from the SD card to PSRAM (BEAT page) */
+
+    /* all voices start silent; the audio loop sets the two track volumes each pass */
+    for (uint32_t i = 0; i < SAMPLE_TOTAL_COUNT; i++)
+    {
+        Scratch_SetVolume(0.0f, (uint8_t)i);
+    }
+
+    Ws2812_Setup();
+
     Ui_Setup();
 
-    Scratch_SetPitchAbs(ui_pitch, (uint8_t)ui_selected); /* start playback of the selected sample */
-    Scratch_SetVolume(ui_volume, (uint8_t)ui_selected);
+    Scratch_SetPitchAbs(ui_pitch * ui_sample_speed(ui_selected), (uint8_t)ui_selected); /* start playback of the selected sample */
 }
 
 static bool ui_playing = false; /* play/pause state of the selected sample; start paused */
+
+/* ramped track volumes and the separate track buses for the MIX routing */
+static float mix_vol_sample = 0.0f; /* scratch (sample) track volume */
+static float mix_vol_beat = 0.0f;   /* beat loop track volume */
+static Q1_14 mix_beat_l[SAMPLE_BUFFER_SIZE], mix_beat_r[SAMPLE_BUFFER_SIZE];
+static Q1_14 mix_fx_l[SAMPLE_BUFFER_SIZE], mix_fx_r[SAMPLE_BUFFER_SIZE];
+static Q1_14 mix_dry_l[SAMPLE_BUFFER_SIZE], mix_dry_r[SAMPLE_BUFFER_SIZE];
 
 void loop_4th(void)
 {
@@ -173,8 +193,48 @@ void loop_4th(void)
             }
         }
     }
-    Scratch_SetPitchAbs(pitch, (uint8_t)ui_selected);
-    Ui_AdvancePlayback(pitch); /* keep waveform play cursor in sync */
+    /* engine position and pitch are in 16-bit sample units; stereo needs double pitch */
+    float chan_speed = ui_sample_speed(ui_selected);
+    Scratch_SetPitchAbs(pitch * chan_speed, (uint8_t)ui_selected);
+    float adv_pitch = pitch * chan_speed;
+    if (ui_beat_track >= 0)
+    {
+        if (ui_beat_playing)
+        {
+            /* beat loop track: normal speed, own position, independent of the scratch track */
+            float beat_pitch = ui_sample_speed(ui_beat_track);
+            uint32_t beat_cnt = ui_wave_samples[ui_beat_track];
+            ui_beat_pos_f += beat_pitch * (float)SAMPLE_BUFFER_SIZE;
+            if (beat_cnt > 0)
+            {
+                while (ui_beat_pos_f >= (float)beat_cnt)
+                {
+                    ui_beat_pos_f -= (float)beat_cnt;
+                }
+            }
+            if (ui_beat_pos_f < 0.0f)
+            {
+                ui_beat_pos_f = 0.0f;
+            }
+            Scratch_SetPitchAbs(beat_pitch, (uint8_t)ui_beat_track);
+            Scratch_SetPosition(ui_beat_pos_f, (uint8_t)ui_beat_track);
+            if (ui_beat_track == ui_selected)
+            {
+                adv_pitch = beat_pitch;
+            }
+        }
+        else if (ui_beat_track != ui_selected)
+        {
+            Scratch_SetPitchAbs(0.0f, (uint8_t)ui_beat_track);
+        }
+    }
+    Ui_AdvancePlayback(adv_pitch); /* keep waveform play cursor in sync */
+    /* force the engine scratch position to the tracked position so cursor and audio stay in sync
+       (the engine wraps stereo samples at the wrong point) */
+    if (pitch != 0.0f && !(ui_beat_track == ui_selected && ui_beat_playing))
+    {
+        Scratch_SetPosition(ui_play_pos_f[ui_selected], (uint8_t)ui_selected);
+    }
     Ui_SetSensorPitch((!ui_playing && !mpr_jog_down) ? 0.0f : sensorPitch);
 }
 
@@ -193,12 +253,11 @@ void loop(void)
 {
     static int loop_cnt_1hz = 0; /*!< counter to allow 1Hz loop cycle */
     static int last_selected = -1;
-    static int last_vol_idx = -1;
-    static float applied_vol = -1.0f;
 
     Ui_Loop();
     Mpr_Loop();
     Ui_SetJogTouched(mpr_jog_down);
+    Ui_SetButtonSensors(mpr_display_touched); /* lower row: all 12 sensor states */
     {
         static int applied_touch_thresh = 0;
         if (ui_touch_thresh != applied_touch_thresh)
@@ -226,6 +285,22 @@ void loop(void)
         }
     }
 
+    Ws2812_SetPlaying(ui_playing); /* 7th LED under the play button */
+    Ui_SetPlaying(ui_playing);     /* play state LED on screen */
+    Ui_SetIrqActive((millis() - mpr_irq_last_ms) < 60); /* on-screen IRQ LED next to touch LED */
+
+    /* 6 MPR121 buttons: toggle WS2812 LEDs 0..5 and their screen status LEDs */
+    {
+        static uint8_t led_mask = 0x3F; /* all 6 LEDs on at start */
+        if (mpr_btn_toggle)
+        {
+            led_mask ^= mpr_btn_toggle;
+            mpr_btn_toggle = 0;
+            Ws2812_SetLedMask(led_mask);
+            Ui_SetButtonLeds(led_mask);
+        }
+    }
+
     if (ui_selected != last_selected)
     {
         for (uint32_t i = 0; i < sizeof(sample_list) / sizeof(sample_list[0]); i++)
@@ -235,28 +310,26 @@ void loop(void)
         last_selected = ui_selected;
     }
 
-    /* scratch cross fader: cut the audio channel or let it play at screen volume */
+    /* track volumes: the cross fader cuts the sample track only, the beat loop keeps its own level */
     {
-        float target_vol = ui_fader_cut ? 0.0f : ui_volume;
-        if (last_vol_idx != ui_selected)
+        float target_sample = ui_fader_cut ? 0.0f : ui_volume;
+        float target_beat = ui_fader_beat_cut ? 0.0f : ui_beat_volume;
+        const float step = 0.08f;
+        if (mix_vol_sample < target_sample)
         {
-            last_vol_idx = ui_selected;
-            applied_vol = target_vol;
-            Scratch_SetVolume(applied_vol, (uint8_t)ui_selected);
+            mix_vol_sample = fminf(target_sample, mix_vol_sample + step);
         }
-        else if (applied_vol != target_vol)
+        else if (mix_vol_sample > target_sample)
         {
-            /* short 2-step ramp to avoid a click */
-            float step = 0.5f;
-            if (applied_vol < target_vol)
-            {
-                applied_vol = fminf(target_vol, applied_vol + step);
-            }
-            else
-            {
-                applied_vol = fmaxf(target_vol, applied_vol - step);
-            }
-            Scratch_SetVolume(applied_vol, (uint8_t)ui_selected);
+            mix_vol_sample = fmaxf(target_sample, mix_vol_sample - step);
+        }
+        if (mix_vol_beat < target_beat)
+        {
+            mix_vol_beat = fminf(target_beat, mix_vol_beat + step);
+        }
+        else if (mix_vol_beat > target_beat)
+        {
+            mix_vol_beat = fmaxf(target_beat, mix_vol_beat - step);
         }
     }
 
@@ -289,7 +362,81 @@ void loop(void)
 
     mul(left, app.inputGain, left, SAMPLE_BUFFER_SIZE);
     mul(right, app.inputGain, right, SAMPLE_BUFFER_SIZE);
+
+    /* two track buses: scratch (sample) track in left/right, beat loop track in mix_beat_l/r */
+    memset(mix_beat_l, 0, sizeof(mix_beat_l));
+    memset(mix_beat_r, 0, sizeof(mix_beat_r));
+    int bs = ui_beat_track;
+    bool split = (bs >= 0 && bs != ui_selected);
+    float vs = mix_vol_sample;
+    float vb = ui_beat_playing ? mix_vol_beat : 0.0f;
+    if (bs == ui_selected && ui_beat_playing)
+    {
+        vs = vb; /* same voice: the beat loop controls it */
+    }
+    if (!split)
+    {
+        vb = 0.0f; /* one voice only: no separate beat bus */
+    }
+    Scratch_SetVolume(vs, (uint8_t)ui_selected);
+    if (split)
+    {
+        Scratch_SetVolume(0.0f, (uint8_t)bs);
+    }
     Scratch_Process(left, right, SAMPLE_BUFFER_SIZE);
+    if (split)
+    {
+        Scratch_SetVolume(0.0f, (uint8_t)ui_selected);
+        Scratch_SetVolume(vb, (uint8_t)bs);
+        Scratch_Process(mix_beat_l, mix_beat_r, SAMPLE_BUFFER_SIZE);
+    }
+
+    /* MIX page FX routing: routed tracks share the chorus -> delay -> reverb chain, other tracks stay dry */
+    bool route_s = ui_fx_route_sample;
+    bool route_b = ui_fx_route_beat && split;
+    for (uint32_t n = 0; n < SAMPLE_BUFFER_SIZE; n++)
+    {
+        int32_t s_l = 0;
+        int32_t s_r = 0;
+        int32_t d_l = 0;
+        int32_t d_r = 0;
+        if (route_s)
+        {
+            s_l += left[n].s16;
+            s_r += right[n].s16;
+        }
+        else
+        {
+            d_l += left[n].s16;
+            d_r += right[n].s16;
+        }
+        if (route_b)
+        {
+            s_l += mix_beat_l[n].s16;
+            s_r += mix_beat_r[n].s16;
+        }
+        else
+        {
+            d_l += mix_beat_l[n].s16;
+            d_r += mix_beat_r[n].s16;
+        }
+        mix_fx_l[n].s16 = (int16_t)s_l;
+        mix_fx_r[n].s16 = (int16_t)s_r;
+        mix_dry_l[n].s16 = (int16_t)d_l;
+        mix_dry_r[n].s16 = (int16_t)d_r;
+    }
+    Fx_Process(mix_fx_l, mix_fx_r, SAMPLE_BUFFER_SIZE);
+    for (uint32_t n = 0; n < SAMPLE_BUFFER_SIZE; n++)
+    {
+        int32_t o_l = (int32_t)mix_fx_l[n].s16 + (int32_t)mix_dry_l[n].s16;
+        int32_t o_r = (int32_t)mix_fx_r[n].s16 + (int32_t)mix_dry_r[n].s16;
+        if (o_l > 16384) o_l = 16384;
+        if (o_l < -16384) o_l = -16384;
+        if (o_r > 16384) o_r = 16384;
+        if (o_r < -16384) o_r = -16384;
+        left[n].s16 = (int16_t)o_l;
+        right[n].s16 = (int16_t)o_r;
+    }
 
     Audio_Output(left, right);
 }
