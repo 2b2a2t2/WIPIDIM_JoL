@@ -1,0 +1,9 @@
+{
+  "additionalFiles": "../..,../..,../../..,../../..,../../..,../../..,../..,../..,../../..,../../..,../../..,../../..,../../..,../../..,../../..,../../..,../../..,../../..,../../..,../..,../..,../..",
+  "compiler.optimization_flags": "-Os",
+  "customBuildProperties": "",
+  "fqbn": "esp32:esp32:esp32s3:UploadSpeed=921600,USBMode=hwcdc,CDCOnBoot=default,MSCOnBoot=default,DFUOnBoot=default,UploadMode=default,CPUFreq=240,FlashMode=qio,FlashSize=4M,PartitionScheme=huge_app,DebugLevel=none,PSRAM=opi,LoopCore=1,EventsCore=1,EraseFlash=none,JTAGAdapter=default,ZigbeeMode=default",
+  "hardwareFolders": "/Users/macadmin/Library/Arduino15/packages/esp32/hardware/esp32/3.3.11,/Users/macadmin/Library/Arduino15/packages/esp32/hardware/esp32/3.3.11",
+  "otherLibrariesFolders": "/Users/macadmin/Documents/Arduino/libraries",
+  "sketchLocation": "/Users/macadmin/Desktop/JOL/WIPIDIM_JoL/ml_scratch"
+}

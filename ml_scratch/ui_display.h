@@ -22,6 +22,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <freertos/FreeRTOS.h>
 #include <esp_sleep.h>
 #include <driver/gpio.h>
 #include <driver/rtc_io.h>
@@ -33,7 +34,8 @@
 /* ---------- public state ---------- */
 static int ui_selected = 0;
 static float ui_pitch = 1.0f;     /* manual pitch for the selected sample (-2.0 .. +2.0) */
-static float ui_volume = 0.01f;   /* volume of the scratch (sample) track (0.0 .. 1.0) */
+static float ui_volume = 0.01f;   /* LIVE page master volume, applies to sample and beat (0.0 .. 1.0) */
+static float ui_sample_volume = 0.01f; /* MIX page volume of the scratch (sample) track (0.0 .. 1.0) */
 static float ui_beat_volume = 0.01f; /* volume of the beat loop track (MIX page, 0.0 .. 1.0) */
 static bool ui_fx_route_sample = false; /* MIX page: scratch track goes through the FX chain */
 static bool ui_fx_route_beat = false;   /* MIX page: beat loop track goes through the FX chain */
@@ -42,6 +44,12 @@ static bool ui_fader_beat_cut = false; /* true = physical cross fader cuts the b
 static float ui_fader_pos = 0.0f; /* cross fader position, 0.0 .. 1.0 */
 static float ui_fader_shown = -1.0f; /* last drawn cross fader position */
 static bool ui_fader_invert = true;  /* false = low end cuts, true = high end cuts */
+static float ui_fader_curve = 1.0f; /* cross fader curve exponent (0.50 .. 2.00, 1.00 = linear) */
+static float ui_fader_left_cut = 0.37f; /* left cut-in point (0.05 .. 0.95) */
+static float ui_fader_right_cut = 0.63f; /* right cut-in point (0.05 .. 0.95) */
+static int ui_fader_smooth = 50; /* cross fader smoothing 0..100 % (0 = off, 100 = heavy) */
+static bool ui_fader_view = false; /* CONFIG: true = cross fader setup page (curve, cut ins, smoothing) */
+static volatile bool ui_fine_update = true; /* FINE 32: update jog pitch and position every 32 samples */
 static int ui_touch_thresh = 20;  /* MPR121 touch threshold (higher = less sensitive) */
 static float ui_jog_sens = 1.0f;  /* jog wheel sensitivity multiplier (0.25 .. 2.00) */
 static int ui_jog_smooth = 84;  /* AS5600 pitch smoothing, 0..100 % (84 = old fixed value) */
@@ -63,6 +71,20 @@ static float ui_fx_reverb_level = 0.35f; /* reverb level 0.0 .. 1.0 */
 static float ui_fx_chorus_level = 0.50f; /* chorus level 0.0 .. 1.0 */
 static bool ui_hotcue_trig_pending = false;
 static float ui_hotcue_trig_pos = 0.0f;
+static portMUX_TYPE ui_hotcue_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* state passed from the audio loop (core 1) to the display task (core 0) */
+static volatile bool ui_in_jog_down = false;
+static volatile uint16_t ui_in_sensor_mask = 0;
+static volatile uint8_t ui_in_btn_led_mask = 0x3F;
+static volatile bool ui_in_playing = false;
+static volatile bool ui_in_irq_active = false;
+static volatile float ui_in_sensor_pitch = 0.0f;
+static volatile float ui_in_fader_pos = 0.0f;
+static volatile float ui_in_fader_raw = 0.0f; /* raw cross fader position before smoothing */
+static int ui_fader_raw_shown = -1;
+static int ui_fader_smooth_shown = -1;
+static volatile bool ui_beat_restart = false; /* request: restart beat loop from 0 on the audio core */
 
 /* ---------- layout (landscape 480x272, rotated 90 deg left from portrait) ---------- */
 #define UI_W 480
@@ -1215,15 +1237,15 @@ static void ui_zoom_wave(int dir)
     ui_draw_zoom_buttons();
 }
 
-/* called from the audio loop with the pitch used for the selected sample */
-void Ui_AdvancePlayback(float pitch)
+/* called from the audio loop with the pitch used for the selected sample over n samples */
+void Ui_AdvancePlayback(float pitch, uint32_t n)
 {
     uint32_t cnt = ui_wave_samples[ui_selected];
     if (cnt == 0 || pitch == 0.0f)
     {
         return;
     }
-    float pos = ui_play_pos_f[ui_selected] + pitch * (float)SAMPLE_BUFFER_SIZE;
+    float pos = ui_play_pos_f[ui_selected] + pitch * (float)n;
     float fcnt = (float)cnt;
     while (pos >= fcnt)
     {
@@ -1256,68 +1278,60 @@ static void ui_draw_button(int i)
     ui_text_centered(ui_font16, x, y, UI_BTN_W, UI_BTN_H, ui_sample_names[i], fg);
 }
 
-/* tiny 4x6 pixel font for the fader labels beside the tracks */
-static const uint8_t ui_tiny_font[26][6] = {
-    { 0x6, 0x9, 0x9, 0xF, 0x9, 0x9 }, /* A */
-    { 0xE, 0x9, 0x9, 0xE, 0x9, 0xE }, /* B */
-    { 0x7, 0x8, 0x8, 0x8, 0x8, 0x7 }, /* C */
-    { 0xE, 0x9, 0x9, 0x9, 0x9, 0xE }, /* D */
-    { 0xF, 0x8, 0x8, 0xE, 0x8, 0xF }, /* E */
-    { 0xF, 0x8, 0x8, 0xE, 0x8, 0x8 }, /* F */
-    { 0x7, 0x8, 0x8, 0xB, 0x9, 0x7 }, /* G */
-    { 0x9, 0x9, 0x9, 0xF, 0x9, 0x9 }, /* H */
-    { 0xF, 0x6, 0x6, 0x6, 0x6, 0xF }, /* I */
-    { 0x3, 0x1, 0x1, 0x1, 0x9, 0x6 }, /* J */
-    { 0x9, 0xA, 0xC, 0xA, 0x9, 0x9 }, /* K */
-    { 0x8, 0x8, 0x8, 0x8, 0x8, 0xF }, /* L */
-    { 0x9, 0xF, 0xF, 0x9, 0x9, 0x9 }, /* M */
-    { 0x9, 0xD, 0xB, 0x9, 0x9, 0x9 }, /* N */
-    { 0x6, 0x9, 0x9, 0x9, 0x9, 0x6 }, /* O */
-    { 0xF, 0x9, 0x9, 0xF, 0x8, 0x8 }, /* P */
-    { 0x6, 0x9, 0x9, 0x9, 0xA, 0x5 }, /* Q */
-    { 0xE, 0x9, 0x9, 0xE, 0xA, 0x9 }, /* R */
-    { 0x7, 0x8, 0x8, 0x6, 0x1, 0xE }, /* S */
-    { 0xF, 0x6, 0x6, 0x6, 0x6, 0x6 }, /* T */
-    { 0x9, 0x9, 0x9, 0x9, 0x9, 0x6 }, /* U */
-    { 0x9, 0x9, 0x9, 0x9, 0x6, 0x6 }, /* V */
-    { 0x9, 0x9, 0x9, 0xF, 0xF, 0x9 }, /* W */
-    { 0x9, 0x9, 0x6, 0x6, 0x9, 0x9 }, /* X */
-    { 0x9, 0x9, 0x6, 0x6, 0x6, 0x6 }, /* Y */
-    { 0xF, 0x1, 0x2, 0x4, 0x8, 0xF }  /* Z */
-};
-
-static int ui_tiny_text_width(const char *s)
+/* vertical NASA font text, reads bottom to top; x is the left edge, y_center the vertical center */
+static void ui_text_v(const BffFont &f, int x, int y_center, const char *s, uint16_t color)
 {
-    int n = (int)strlen(s);
-    return n > 0 ? n * 5 - 1 : 0;
-}
-
-static void ui_tiny_text(int x, int y, const char *s, uint16_t color)
-{
-    if (!ui_canvas || !ui_canvas->fb())
+    if (!ui_canvas || !ui_canvas->fb() || s == nullptr || *s == 0)
     {
         return;
     }
+    int total = bff_text_width(f, s);
+    int top = y_center - total / 2;
+    float cx = 0.0f;
     for (const char *p = s; *p; ++p)
     {
-        if (*p >= 'A' && *p <= 'Z')
+        uint16_t gid = bff_gid(f, *p);
+        uint32_t off = 0, len = 0;
+        if (gid == 0 || !bff_glyph_off(f, gid, off, len))
         {
-            const uint8_t *g = ui_tiny_font[*p - 'A'];
-            for (int row = 0; row < 6; row++)
+            cx += (float)f.ascent * 0.3f;
+            continue;
+        }
+        const uint8_t *g = f.data + f.glyf_pos + off;
+        BffBits br = { g, len * 8, 0 };
+        uint32_t adv_raw = br.read(f.advbits);
+        int32_t bx = br.read_signed(f.xybits);
+        int32_t by = br.read_signed(f.xybits);
+        uint32_t gw = br.read(f.whbits);
+        uint32_t gh = br.read(f.whbits);
+        float adv = bff_advance(f, adv_raw);
+        if (gw > 0 && gh > 0 && gw < 40 && gh < 40)
+        {
+            int base_row = (int)f.ascent - (by + (int)gh);
+            int pen = (int)(cx + 0.5f) + bx;
+            for (uint32_t row = 0; row < gh; row++)
             {
-                for (int col = 0; col < 4; col++)
+                for (uint32_t col = 0; col < gw; col++)
                 {
-                    if (g[row] & (0x8 >> col))
+                    if (br.read(1))
                     {
-                        ui_canvas->drawPixel(x + col, y + row, color);
+                        int px = x + base_row + (int)row;
+                        int py = top + total - 1 - pen - (int)col;
+                        if (px >= 0 && px < UI_W && py >= 0 && py < UI_H)
+                        {
+                            ui_canvas->drawPixel(px, py, color);
+                        }
                     }
                 }
             }
         }
-        x += 5;
+        cx += adv;
     }
-    ui_mark_rows(y - 1, 8);
+    ui_mark_rows(top - 2, total + 4);
 }
+
+/* left edge of the vertical label beside a slider at cx */
+#define UI_SL_LABEL_X(cx) ((cx) - UI_SL_W / 2 - 6 - bff_line_height(ui_font10))
 
 static int ui_slider_cx(int which)
 {
@@ -1354,7 +1368,7 @@ static void ui_draw_slider(int which)
     if (t < 0.0f) t = 0.0f;
     if (t > 1.0f) t = 1.0f;
 
-    ui_fill(cx - 16, UI_SL_TOP - 3, 32, h + 6, UI_BG);
+    ui_fill(cx - UI_SL_W / 2 - 2, UI_SL_TOP - 3, UI_SL_W + 4, h + 6, UI_BG);
     /* QESSEQ16 vertical level bar: rounded dark track with cyan fill from the bottom */
     ui_fill_round(cx - UI_SL_W / 2, UI_SL_TOP, UI_SL_W, h, UI_BAR_RADIUS, UI_BTN);
     int fill_h = (int)(h * t + 0.5f);
@@ -1399,9 +1413,9 @@ static void ui_draw_jog_led(void)
     {
         return;
     }
-    const int cx = 12;
-    const int cy = 258;
-    const int r = 5;
+    const int cx = 14;
+    const int cy = 111;
+    const int r = 4;
     ui_canvas->fillCircle(cx, cy, r, ui_jog_led_on ? UI_ACCENT : UI_BG);
     ui_canvas->drawCircle(cx, cy, r, UI_EDGE);
     ui_mark_rows(cy - r - 1, 2 * r + 3);
@@ -1423,9 +1437,9 @@ static void ui_draw_irq_led(void)
     {
         return;
     }
-    const int cx = 12;
-    const int cy = 242;
-    const int r = 5;
+    const int cx = 30;
+    const int cy = 111;
+    const int r = 4;
     ui_canvas->fillCircle(cx, cy, r, ui_irq_led_on ? UI_ACCENT : UI_BG);
     ui_canvas->drawCircle(cx, cy, r, UI_EDGE);
     ui_mark_rows(cy - r - 1, 2 * r + 3);
@@ -1447,24 +1461,24 @@ static void ui_draw_btn_leds(void)
     {
         return;
     }
-    const int cy_led = 105;    /* upper row: 6 LED states (cyan) */
-    const int cy_sensor = 116; /* lower row: 12 sensor states, pads 0..11 (green) */
+    const int cy_led = 111;    /* upper row: 6 LED states (cyan), after the jog and IRQ LEDs */
+    const int cy_sensor = 122; /* lower row: 12 sensor states, pads 0..11 (green) */
     const int r = 3;
     for (int i = 0; i < 6; i++)
     {
-        int cx = 14 + i * 18;
+        int cx = 48 + i * 18;
         bool led_on = (ui_btn_led_mask & (1u << i)) != 0;
         ui_canvas->fillCircle(cx, cy_led, r, led_on ? UI_ACCENT : UI_BG);
         ui_canvas->drawCircle(cx, cy_led, r, UI_EDGE);
     }
     for (int i = 0; i < 12; i++)
     {
-        int cx = 9 + i * 10;
+        int cx = 48 + i * 10;
         bool sens_on = (ui_btn_sensor_mask & (1u << i)) != 0;
         ui_canvas->fillCircle(cx, cy_sensor, r, sens_on ? UI_GREEN : UI_BG);
         ui_canvas->drawCircle(cx, cy_sensor, r, UI_EDGE);
     }
-    ui_mark_rows(cy_led - r - 1, cy_sensor - cy_led + 2 * r + 3);
+    ui_mark_rows(cy_led - 5, (cy_sensor + 5) - (cy_led - 5));
 }
 
 void Ui_SetButtonLeds(uint8_t mask)
@@ -1493,8 +1507,8 @@ static void ui_draw_play_led(void)
     {
         return;
     }
-    const int cx = 14 + 6 * 18;
-    const int cy = 105;
+    const int cx = 48 + 6 * 18;
+    const int cy = 111;
     const int r = 3;
     ui_canvas->fillCircle(cx, cy, r, ui_play_led_on ? UI_ACCENT : UI_BG);
     ui_canvas->drawCircle(cx, cy, r, UI_EDGE);
@@ -1522,6 +1536,7 @@ static void ui_draw_fader_state(void)
     float t = ui_fader_pos;
     if (t < 0.0f) t = 0.0f;
     if (t > 1.0f) t = 1.0f;
+    t = powf(t, ui_fader_curve);
     ui_fader_shown = ui_fader_pos;
     ui_fill(228, 102, 122, 17, UI_BG);
     ui_fill_round(x, y, w, h, 4, UI_BTN);
@@ -1679,14 +1694,10 @@ static void ui_draw_fx_area(void)
     for (int i = 0; i < UI_SL_COUNT; i++)
     {
         int cx = ui_slider_cx(i);
-        int tw = ui_tiny_text_width(ui_fx_slider_names[i]);
-        int ly = UI_FX_SL_TOP + (UI_FX_SL_BOT - UI_FX_SL_TOP - 6) / 2;
-        ui_tiny_text(cx - UI_SL_W / 2 - 4 - tw, ly, ui_fx_slider_names[i], UI_CAPTION);
+        ui_text_v(ui_font10, UI_SL_LABEL_X(cx), (UI_FX_SL_TOP + UI_FX_SL_BOT) / 2, ui_fx_slider_names[i], UI_CAPTION);
         ui_draw_fx_slider_value(i);
         ui_draw_fx_slider(i);
     }
-    ui_draw_irq_led();
-    ui_draw_jog_led();
 }
 
 static void ui_draw_main_area(void);
@@ -1704,17 +1715,47 @@ static void ui_draw_loop_button(void)
     ui_text_centered(ui_font10, x, y, UI_HOTCUE_W, UI_SAMPLE_H, "LOOP", playing ? UI_BG : (assigned ? UI_GREEN : UI_CAPTION));
 }
 
+static void ui_draw_fine_button(void)
+{
+    bool on = ui_fine_update;
+    ui_fill(UI_FLIP_X, UI_FLIP_Y, UI_FLIP_W, UI_FLIP_H, UI_BG);
+    ui_fill_round(UI_FLIP_X, UI_FLIP_Y, UI_FLIP_W, UI_FLIP_H, UI_BTN_RADIUS, on ? UI_ACCENT : UI_BG);
+    ui_draw_round(UI_FLIP_X, UI_FLIP_Y, UI_FLIP_W, UI_FLIP_H, UI_BTN_RADIUS, on ? UI_ACCENT : UI_EDGE);
+    ui_text_centered(ui_font12, UI_FLIP_X, UI_FLIP_Y, UI_FLIP_W, UI_FLIP_H, on ? "FINE 32 ON" : "FINE 32 OFF", on ? UI_BG : UI_CAPTION);
+}
+
+static void ui_toggle_fine_update(void)
+{
+    ui_fine_update = !ui_fine_update;
+    ui_draw_fine_button();
+}
+
 static void ui_draw_right_buttons(void)
 {
     /* clear the full three-row control column before drawing the active mode */
     ui_fill(UI_MODE_X, UI_MODE_Y, UI_MODE_W, UI_PWR_Y + UI_PWR_H - UI_MODE_Y, UI_BG);
-    /* top row: LIVE and FX buttons (split mode button) */
-    ui_draw_live_small_button(UI_MODE_X, UI_MODE_Y, UI_SAMPLE_W, "LIVE", ui_live_mode && !ui_fx_view);
-    ui_draw_live_small_button(UI_HOTCUE_X, UI_MODE_Y, UI_HOTCUE_W, "FX", ui_live_mode && ui_fx_view);
+    /* top row: mode button + sub page button */
+    if (ui_live_mode)
+    {
+        ui_draw_live_small_button(UI_MODE_X, UI_MODE_Y, UI_SAMPLE_W, "LIVE", !ui_fx_view);
+        ui_draw_live_small_button(UI_HOTCUE_X, UI_MODE_Y, UI_HOTCUE_W, "FX", ui_fx_view);
+    }
+    else
+    {
+        ui_draw_live_small_button(UI_MODE_X, UI_MODE_Y, UI_SAMPLE_W, "CONFIG", !ui_fader_view);
+        ui_draw_live_small_button(UI_HOTCUE_X, UI_MODE_Y, UI_HOTCUE_W, "FADER", ui_fader_view);
+    }
     if (!ui_live_mode)
     {
-        ui_draw_flip_button();
-        ui_draw_power_button();
+        if (!ui_fader_view)
+        {
+            ui_draw_flip_button();
+            ui_draw_power_button();
+        }
+        else
+        {
+            ui_draw_fine_button();
+        }
     }
     else
     {
@@ -1728,18 +1769,14 @@ static void ui_draw_right_buttons(void)
 static void ui_draw_faders_area(void)
 {
     ui_fill(0, UI_SL_TOP - 2, 350, UI_SL_VALUE_Y + 20 - (UI_SL_TOP - 2), UI_BG);
-    const char *labels[UI_SL_COUNT] = { "PITCH", "VOLUME", "TOUCH", "JOG SENS", "SMOOTH" };
+    const char *labels[UI_SL_COUNT] = { "PITCH", "MASTER", "TOUCH", "JOG SENS", "SMOOTH" };
     for (int i = 0; i < UI_SL_COUNT; i++)
     {
         int cx = ui_slider_cx(i);
-        int tw = ui_tiny_text_width(labels[i]);
-        int ly = UI_SL_TOP + (UI_SL_BOT - UI_SL_TOP - 6) / 2;
-        ui_tiny_text(cx - UI_SL_W / 2 - 4 - tw, ly, labels[i], UI_CAPTION);
+        ui_text_v(ui_font10, UI_SL_LABEL_X(cx), (UI_SL_TOP + UI_SL_BOT) / 2, labels[i], UI_CAPTION);
         ui_draw_slider_value(i);
         ui_draw_slider(i);
     }
-    ui_draw_irq_led();
-    ui_draw_jog_led();
 }
 
 static void ui_draw_hotcues_grid(void)
@@ -1751,8 +1788,6 @@ static void ui_draw_hotcues_grid(void)
         ui_draw_hotcue_button(x, UI_HC_Y0, col, ui_hotcue_set[ui_selected][col]);
         ui_draw_hotcue_delete_button(x, UI_HC_Y0 + UI_HC_H + UI_HC_GAP_Y);
     }
-    ui_draw_irq_led();
-    ui_draw_jog_led();
 }
 
 #define UI_BEAT_NAME_H 38 /* top part of a beat cell: selects the scratch sample */
@@ -1800,8 +1835,6 @@ static void ui_draw_beat_grid(void)
             ui_draw_beat_button(x, y, i);
         }
     }
-    ui_draw_irq_led();
-    ui_draw_jog_led();
 }
 
 /* MIX page: per-track volume sliders and FX routing buttons */
@@ -1814,14 +1847,12 @@ static void ui_draw_mix_slider(int which)
 {
     int cx = ui_mix_slider_cx(which);
     int h = UI_SL_BOT - UI_SL_TOP;
-    float v = (which == 0) ? ui_volume : ui_beat_volume;
+    float v = (which == 0) ? ui_sample_volume : ui_beat_volume;
     if (v < 0.0f) v = 0.0f;
     if (v > 1.0f) v = 1.0f;
     ui_fill(cx - 62, UI_SL_TOP - 3, 80, h + 6, UI_BG);
     const char *label = (which == 0) ? "SAMPLE" : "BEAT";
-    int tw = ui_tiny_text_width(label);
-    int ly = UI_SL_TOP + (UI_SL_BOT - UI_SL_TOP - 6) / 2;
-    ui_tiny_text(cx - UI_SL_W / 2 - 4 - tw, ly, label, UI_CAPTION);
+    ui_text_v(ui_font10, UI_SL_LABEL_X(cx), (UI_SL_TOP + UI_SL_BOT) / 2, label, UI_CAPTION);
     ui_fill_round(cx - UI_SL_W / 2, UI_SL_TOP, UI_SL_W, h, UI_BAR_RADIUS, UI_BTN);
     int fill_h = (int)(h * v + 0.5f);
     if (fill_h > 1)
@@ -1852,13 +1883,111 @@ static void ui_draw_mix_area(void)
     ui_draw_mix_slider(1);
     ui_draw_mix_route_button(UI_MIX_RT1_Y, "SAMPLE", ui_fx_route_sample);
     ui_draw_mix_route_button(UI_MIX_RT2_Y, "BEAT", ui_fx_route_beat);
-    ui_draw_irq_led();
-    ui_draw_jog_led();
+}
+
+/* CONFIG cross fader page: curve, left cut in, right cut in, smoothing */
+#define UI_FADER_CFG_SLIDERS 4
+static const char *ui_fader_cfg_names[UI_FADER_CFG_SLIDERS] = { "CURVE", "LEFT CUT", "RIGHT CUT", "SMOOTH" };
+
+static float ui_fader_cfg_t(int which)
+{
+    if (which == 0)
+    {
+        return (ui_fader_curve - 0.5f) / 1.5f;
+    }
+    if (which == 1)
+    {
+        return (ui_fader_left_cut - 0.05f) / 0.9f;
+    }
+    if (which == 2)
+    {
+        return (ui_fader_right_cut - 0.05f) / 0.9f;
+    }
+    return (float)ui_fader_smooth / 100.0f;
+}
+
+static void ui_draw_fader_cfg_slider(int which)
+{
+    int cx = ui_slider_cx(which);
+    int h = UI_SL_BOT - UI_SL_TOP;
+    float t = ui_fader_cfg_t(which);
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    ui_fill(cx - UI_SL_W / 2 - 2, UI_SL_TOP - 3, UI_SL_W + 4, h + 6, UI_BG);
+    ui_fill_round(cx - UI_SL_W / 2, UI_SL_TOP, UI_SL_W, h, UI_BAR_RADIUS, UI_BTN);
+    int fill_h = (int)(h * t + 0.5f);
+    if (fill_h > 1)
+    {
+        ui_fill(cx - UI_SL_W / 2 + 1, UI_SL_BOT - fill_h + 1, UI_SL_W - 2, fill_h - 1, UI_ACCENT);
+    }
+}
+
+static void ui_draw_fader_cfg_value(int which)
+{
+    char buf[16];
+    if (which == 0)
+    {
+        snprintf(buf, sizeof(buf), "%0.2f", ui_fader_curve);
+    }
+    else if (which == 1)
+    {
+        snprintf(buf, sizeof(buf), "%d%%", (int)(ui_fader_left_cut * 100.0f + 0.5f));
+    }
+    else if (which == 2)
+    {
+        snprintf(buf, sizeof(buf), "%d%%", (int)(ui_fader_right_cut * 100.0f + 0.5f));
+    }
+    else
+    {
+        snprintf(buf, sizeof(buf), "%d%%", ui_fader_smooth);
+    }
+    int cx = ui_slider_cx(which);
+    int tw = bff_text_width(ui_font12, buf);
+    ui_fill(cx - 32, UI_SL_VALUE_Y - 2, 64, 16, UI_BG);
+    ui_text(ui_font12, cx - tw / 2, UI_SL_VALUE_Y, buf, UI_TEXT);
+}
+
+/* live raw and smoothed fader values, right side of the cross fader page */
+static void ui_draw_fader_raw_values(void)
+{
+    char buf[16];
+    int raw = (int)(ui_in_fader_raw * 100.0f + 0.5f);
+    int sm = (int)(ui_in_fader_pos * 100.0f + 0.5f);
+    if (raw == ui_fader_raw_shown && sm == ui_fader_smooth_shown)
+    {
+        return;
+    }
+    ui_fader_raw_shown = raw;
+    ui_fader_smooth_shown = sm;
+    ui_fill(286, UI_SL_TOP + 8, 64, 44, UI_BG);
+    snprintf(buf, sizeof(buf), "RAW %d%%", raw);
+    ui_text(ui_font10, 288, UI_SL_TOP + 10, buf, UI_DIM);
+    snprintf(buf, sizeof(buf), "SM %d%%", sm);
+    ui_text(ui_font10, 288, UI_SL_TOP + 30, buf, UI_TEXT);
+}
+
+static void ui_draw_fader_cfg_area(void)
+{
+    ui_fill(0, UI_SL_TOP - 2, 350, UI_SL_VALUE_Y + 20 - (UI_SL_TOP - 2), UI_BG);
+    for (int i = 0; i < UI_FADER_CFG_SLIDERS; i++)
+    {
+        int cx = ui_slider_cx(i);
+        ui_text_v(ui_font10, UI_SL_LABEL_X(cx), (UI_SL_TOP + UI_SL_BOT) / 2, ui_fader_cfg_names[i], UI_CAPTION);
+        ui_draw_fader_cfg_value(i);
+        ui_draw_fader_cfg_slider(i);
+    }
+    ui_fader_raw_shown = -1;
+    ui_fader_smooth_shown = -1;
+    ui_draw_fader_raw_values();
 }
 
 static void ui_draw_main_area(void)
 {
-    if (ui_live_mode && ui_fx_view)
+    if (!ui_live_mode && ui_fader_view)
+    {
+        ui_draw_fader_cfg_area();
+    }
+    else if (ui_live_mode && ui_fx_view)
     {
         ui_draw_fx_area();
     }
@@ -1952,8 +2081,10 @@ static void ui_hotcue_press(int pad)
         ui_hotcue_set[s][pad] = true;
         added = true;
     }
+    taskENTER_CRITICAL(&ui_hotcue_mux);
     ui_hotcue_trig_pos = ui_hotcue_pos[s][pad];
     ui_hotcue_trig_pending = true;
+    taskEXIT_CRITICAL(&ui_hotcue_mux);
     if (added)
     {
         int col = ui_hotcue_col(pad);
@@ -1990,14 +2121,18 @@ static void ui_hotcue_delete(int pad)
 
 bool Ui_TakeHotcueTrigger(float *out_pos)
 {
-    if (!ui_hotcue_trig_pending)
+    taskENTER_CRITICAL(&ui_hotcue_mux);
+    bool pending = ui_hotcue_trig_pending;
+    float pos = ui_hotcue_trig_pos;
+    ui_hotcue_trig_pending = false;
+    taskEXIT_CRITICAL(&ui_hotcue_mux);
+    if (!pending)
     {
         return false;
     }
-    ui_hotcue_trig_pending = false;
     if (out_pos)
     {
-        *out_pos = ui_hotcue_trig_pos;
+        *out_pos = pos;
     }
     return true;
 }
@@ -2143,6 +2278,66 @@ static void ui_toggle_fader(void)
     ui_draw_fader_state();
 }
 
+static void ui_toggle_fader_view(void)
+{
+    if (ui_live_mode)
+    {
+        return;
+    }
+    ui_fader_view = !ui_fader_view;
+    ui_draw_right_buttons();
+    ui_draw_main_area();
+}
+
+static void ui_fader_cfg_update_from_y(int which, int ty)
+{
+    float t = (float)(UI_SL_BOT - ty) / (float)(UI_SL_BOT - UI_SL_TOP);
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    bool changed = false;
+    if (which == 0)
+    {
+        float v = roundf((0.5f + t * 1.5f) * 20.0f) / 20.0f;
+        if (v != ui_fader_curve)
+        {
+            ui_fader_curve = v;
+            changed = true;
+        }
+    }
+    else if (which == 1)
+    {
+        float v = roundf((0.05f + t * 0.9f) * 100.0f) / 100.0f;
+        if (v != ui_fader_left_cut)
+        {
+            ui_fader_left_cut = v;
+            changed = true;
+        }
+    }
+    else if (which == 2)
+    {
+        float v = roundf((0.05f + t * 0.9f) * 100.0f) / 100.0f;
+        if (v != ui_fader_right_cut)
+        {
+            ui_fader_right_cut = v;
+            changed = true;
+        }
+    }
+    else
+    {
+        int sm = (int)(t * 100.0f + 0.5f);
+        if (sm != ui_fader_smooth)
+        {
+            ui_fader_smooth = sm;
+            changed = true;
+        }
+    }
+    if (changed)
+    {
+        ui_draw_fader_cfg_slider(which);
+        ui_draw_fader_cfg_value(which);
+    }
+}
+
 static void ui_select_view(bool live, bool fx)
 {
     if (ui_live_mode == live && ui_fx_view == (live && fx))
@@ -2151,6 +2346,7 @@ static void ui_select_view(bool live, bool fx)
     }
     ui_live_mode = live;
     ui_fx_view = live && fx;
+    ui_fader_view = false;
     ui_hotcues_view = false;
     ui_beat_view = false;
     ui_mix_view = false;
@@ -2224,9 +2420,9 @@ static void ui_mix_update_from_y(int which, int ty)
     float v = roundf(t * 100.0f) / 100.0f;
     if (which == 0)
     {
-        if (v != ui_volume)
+        if (v != ui_sample_volume)
         {
-            ui_volume = v;
+            ui_sample_volume = v;
             ui_draw_mix_slider(0);
         }
     }
@@ -2290,31 +2486,17 @@ static void ui_beat_toggle_track(int slot)
     {
         return;
     }
+    /* the audio core applies the engine changes from ui_beat_track / ui_beat_playing */
     if (ui_beat_track != slot)
     {
-        int old = ui_beat_track;
-        if (old >= 0 && old != ui_selected)
-        {
-            Scratch_SetPitchAbs(0.0f, (uint8_t)old);
-            Scratch_SetVolume(0.0f, (uint8_t)old);
-        }
         ui_beat_track = slot;
         ui_beat_pos_f = 0.0f;
-        Scratch_SetPosition(0.0f, (uint8_t)slot);
-        Scratch_SetVolume(ui_volume, (uint8_t)slot);
+        ui_beat_restart = true;
         ui_beat_playing = true;
     }
     else
     {
         ui_beat_playing = !ui_beat_playing;
-    }
-    if (ui_beat_playing)
-    {
-        Scratch_SetPitchAbs(ui_sample_speed(slot), (uint8_t)slot);
-    }
-    else if (slot != ui_selected)
-    {
-        Scratch_SetPitchAbs(0.0f, (uint8_t)slot);
     }
     ui_beat_redraw();
 }
@@ -2484,52 +2666,67 @@ void Fader_Setup(void)
     pinMode(FADER_PIN, INPUT);
     analogReadResolution(12);
     ui_fader_cut = false;
-    ui_fader_pos = (float)analogRead(FADER_PIN) / 4095.0f;
-    if (ui_fader_pos > 1.0f) ui_fader_pos = 1.0f;
-    if (ui_fader_pos < 0.0f) ui_fader_pos = 0.0f;
+    ui_fader_beat_cut = false;
+    float p = (float)analogRead(FADER_PIN) / 4095.0f;
+    if (p > 1.0f) p = 1.0f;
+    if (p < 0.0f) p = 0.0f;
+    ui_fader_pos = p;
+    ui_in_fader_pos = p;
+    ui_in_fader_raw = p;
 }
 
 void Fader_Update(void)
 {
     /* poll every audio block (~2.9 ms): analogRead is fast and does not touch I2C */
     int raw = analogRead(FADER_PIN);
-    ui_fader_pos = (float)raw / 4095.0f;
+    float rp = (float)raw / 4095.0f;
+    if (rp < 0.0f) rp = 0.0f;
+    if (rp > 1.0f) rp = 1.0f;
+    /* smoothing: 0 % = no filter, 100 % = slow filter (alpha 0.02 per audio block) */
+    float alpha = 1.0f - 0.98f * (float)ui_fader_smooth / 100.0f;
+    ui_fader_pos = rp * alpha + ui_fader_pos * (1.0f - alpha);
+    /* curved position 0..1, compared with the left and right cut-in points */
+    float p = ui_fader_pos;
+    if (p < 0.0f) p = 0.0f;
+    if (p > 1.0f) p = 1.0f;
+    float t = powf(p, ui_fader_curve);
+    float lc = ui_fader_left_cut;
+    float rc = ui_fader_right_cut;
+    const float h = 0.04f; /* hysteresis */
     bool cut = ui_fader_cut;
     if (!ui_fader_invert)
     {
         /* low side cuts the sample */
-        if (cut && raw > 1700) cut = false;
-        else if (!cut && raw < 1500) cut = true;
+        if (cut && t > lc + h) cut = false;
+        else if (!cut && t < lc - h) cut = true;
     }
     else
     {
-        /* high half cuts, low half plays */
-        if (cut && raw < 2400) cut = false;
-        else if (!cut && raw > 2600) cut = true;
+        /* high side cuts the sample */
+        if (cut && t < rc - h) cut = false;
+        else if (!cut && t > rc + h) cut = true;
     }
     /* beat loop track is cut on the other side of the fader */
     bool beat_cut = ui_fader_beat_cut;
     if (!ui_fader_invert)
     {
         /* low side cuts the sample, high side cuts the beat */
-        if (beat_cut && raw < 2400) beat_cut = false;
-        else if (!beat_cut && raw > 2600) beat_cut = true;
+        if (beat_cut && t < rc - h) beat_cut = false;
+        else if (!beat_cut && t > rc + h) beat_cut = true;
     }
     else
     {
         /* high side cuts the sample, low side cuts the beat */
-        if (beat_cut && raw > 1700) beat_cut = false;
-        else if (!beat_cut && raw < 1500) beat_cut = true;
+        if (beat_cut && t > lc + h) beat_cut = false;
+        else if (!beat_cut && t < lc - h) beat_cut = true;
     }
     if (cut != ui_fader_cut)
     {
         ui_fader_cut = cut;
     }
     ui_fader_beat_cut = beat_cut;
-    if (fabsf(ui_fader_pos - ui_fader_shown) >= 0.01f)
-    {
-        ui_draw_fader_state();
-    }
+    ui_in_fader_pos = ui_fader_pos;
+    ui_in_fader_raw = rp;
 }
 
 void Ui_Loop(void)
@@ -2590,29 +2787,50 @@ void Ui_Loop(void)
                     ui_zoom_wave(-1);
                 }
 
-                /* LIVE / FX mode buttons (top row of the right column) */
+                /* mode button and sub page button (top row of the right column) */
                 if (ty >= UI_MODE_Y && ty < UI_MODE_Y + UI_MODE_H)
                 {
                     if (tx >= UI_MODE_X && tx < UI_MODE_X + UI_SAMPLE_W)
                     {
-                        if (ui_live_mode && !ui_fx_view)
+                        if (ui_live_mode)
                         {
-                            ui_select_view(false, false); /* back to CONFIG */
+                            if (!ui_fx_view)
+                            {
+                                ui_select_view(false, false); /* back to CONFIG */
+                            }
+                            else
+                            {
+                                ui_select_view(true, false); /* back to LIVE main page */
+                            }
                         }
                         else
                         {
-                            ui_select_view(true, false);
+                            if (ui_fader_view)
+                            {
+                                ui_toggle_fader_view(); /* back to CONFIG main page */
+                            }
+                            else
+                            {
+                                ui_select_view(true, false); /* go to LIVE */
+                            }
                         }
                     }
                     else if (tx >= UI_HOTCUE_X && tx < UI_HOTCUE_X + UI_HOTCUE_W)
                     {
-                        if (ui_live_mode && ui_fx_view)
+                        if (ui_live_mode)
                         {
-                            ui_select_view(false, false); /* back to CONFIG */
+                            if (ui_fx_view)
+                            {
+                                ui_select_view(true, false); /* back to LIVE main page */
+                            }
+                            else
+                            {
+                                ui_select_view(true, true);
+                            }
                         }
                         else
                         {
-                            ui_select_view(true, true);
+                            ui_toggle_fader_view(); /* CONFIG: open/close the cross fader page */
                         }
                     }
                 }
@@ -2730,23 +2948,47 @@ void Ui_Loop(void)
 
                 if (!ui_live_mode)
                 {
-                    /* flip fader button */
-                    if (tx >= UI_FLIP_X && tx < UI_FLIP_X + UI_FLIP_W &&
-                        ty >= UI_FLIP_Y && ty < UI_FLIP_Y + UI_FLIP_H)
+                    if (!ui_fader_view)
                     {
-                        ui_toggle_fader();
-                    }
+                        /* flip fader button */
+                        if (tx >= UI_FLIP_X && tx < UI_FLIP_X + UI_FLIP_W &&
+                            ty >= UI_FLIP_Y && ty < UI_FLIP_Y + UI_FLIP_H)
+                        {
+                            ui_toggle_fader();
+                        }
 
-                    /* power off button: backlight off + deep sleep */
-                    if (tx >= UI_PWR_X && tx < UI_PWR_X + UI_PWR_W &&
-                        ty >= UI_PWR_Y && ty < UI_PWR_Y + UI_PWR_H)
+                        /* power off button: backlight off + deep sleep */
+                        if (tx >= UI_PWR_X && tx < UI_PWR_X + UI_PWR_W &&
+                            ty >= UI_PWR_Y && ty < UI_PWR_Y + UI_PWR_H)
+                        {
+                            ui_power_off();
+                        }
+                    }
+                    else if (tx >= UI_FLIP_X && tx < UI_FLIP_X + UI_FLIP_W &&
+                             ty >= UI_FLIP_Y && ty < UI_FLIP_Y + UI_FLIP_H)
                     {
-                        ui_power_off();
+                        /* FINE 32 on/off */
+                        ui_toggle_fine_update();
                     }
                 }
 
                 /* vertical sliders (MIX track volumes, FX sliders or main sliders) */
-                if (ui_live_mode && !ui_fx_view && ui_mix_view)
+                if (!ui_live_mode && ui_fader_view)
+                {
+                    if (ty >= UI_SL_TOP - 4 && ty <= UI_SL_BOT + 18)
+                    {
+                        for (int i = 0; i < UI_FADER_CFG_SLIDERS; i++)
+                        {
+                            int cx = ui_slider_cx(i);
+                            if (tx >= cx - 34 && tx < cx + 34)
+                            {
+                                ui_active_slider = 30 + i;
+                                break;
+                            }
+                        }
+                    }
+                }
+                else if (ui_live_mode && !ui_fx_view && ui_mix_view)
                 {
                     if (ty >= UI_SL_TOP - 4 && ty <= UI_SL_BOT + 18)
                     {
@@ -2779,7 +3021,11 @@ void Ui_Loop(void)
                     }
                 }
             }
-            if (ui_active_slider >= 20)
+            if (ui_active_slider >= 30)
+            {
+                ui_fader_cfg_update_from_y(ui_active_slider - 30, ty);
+            }
+            else if (ui_active_slider >= 20)
             {
                 ui_mix_update_from_y(ui_active_slider - 20, ty);
             }
@@ -2799,8 +3045,8 @@ void Ui_Loop(void)
         ui_was_touched = touched;
     }
 
-    /* play cursor animation, 30 fps max; when zoomed in the waveform scrolls under a fixed center cursor */
-    if (!ui_wave_render_active && now - ui_last_cursor_ms >= 33)
+    /* play cursor animation, 60 fps max; when zoomed in the waveform scrolls under a fixed center cursor */
+    if (!ui_wave_render_active && now - ui_last_cursor_ms >= 16)
     {
         ui_last_cursor_ms = now;
         if (ui_wave_zoom > 0 && ui_wave_win_len < ui_wave_samples[ui_selected])
@@ -2820,8 +3066,29 @@ void Ui_Loop(void)
     }
 
     ui_draw_beat_bar();
+    if (!ui_live_mode && ui_fader_view)
+    {
+        ui_draw_fader_raw_values();
+    }
     ui_wave_render_step();
     ui_flush_band();
+}
+
+/* runs in the display task on core 0: state from the audio core + touch, scroll and display flush */
+void Ui_DisplayLoop(void)
+{
+    Ui_SetJogTouched(ui_in_jog_down);
+    Ui_SetButtonSensors(ui_in_sensor_mask);
+    Ui_SetPlaying(ui_in_playing);
+    Ui_SetIrqActive(ui_in_irq_active);
+    Ui_SetButtonLeds(ui_in_btn_led_mask);
+    Ui_SetSensorPitch(ui_in_sensor_pitch);
+    ui_fader_pos = ui_in_fader_pos;
+    if (fabsf(ui_fader_pos - ui_fader_shown) >= 0.01f)
+    {
+        ui_draw_fader_state();
+    }
+    Ui_Loop();
 }
 
 /* ---------- AS5600 scratch sensor on Wire1 (temporary pins 5/14) ---------- */
@@ -2913,7 +3180,14 @@ static void scratch_sensor_read_once(void)
 
 void ScratchSensor_Loop(void)
 {
-    /* one read per audio block at 100 kHz keeps the shared I2C bus stable */
+    /* 400 kHz when FINE 32 is on (4 reads per audio block), 100 kHz otherwise */
+    static uint32_t sensor_clock_hz = 0;
+    uint32_t want_hz = ui_fine_update ? 400000 : I2C_SPEED;
+    if (want_hz != sensor_clock_hz)
+    {
+        sensor_clock_hz = want_hz;
+        Wire1.setClock(want_hz);
+    }
     scratch_sensor_read_once();
 }
 
